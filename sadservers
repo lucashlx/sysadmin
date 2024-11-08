@@ -1,0 +1,10 @@
+# Sysadmin, analisando arquivos com maiores repeticões dentor /var/log/access.log
+awk '{print $1}' /var/log/access.log | sort | uniq -c | sort -nr | head -n 1
+Explicação
+awk '{print $1}': captura apenas o primeiro campo, que é o IP.
+sort: ordena os IPs para que sejam contados corretamente.
+uniq -c: conta o número de ocorrências de cada IP.
+sort -nr: organiza em ordem decrescente com base na contagem.
+head -n 1: exibe apenas o IP mais frequente e a contagem.
+
+#
