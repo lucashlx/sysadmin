@@ -1,4 +1,4 @@
-#01 Sysadmin, analisando arquivos com maiores repeticões dentor /var/log/access.log
+#01 Sysadmin, analisando arquivos com maiores repeticões dentro de /var/log/access.log
 awk '{print $1}' /var/log/access.log | sort | uniq -c | sort -nr | head -n 1
 Explicação
 awk '{print $1}': captura apenas o primeiro campo, que é o IP.
