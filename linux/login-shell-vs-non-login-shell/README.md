@@ -18,6 +18,7 @@
 8. [Interatividade](#8-interatividade)
 9. [Aplicação corporativa e automação](#9-aplicação-corporativa-e-automação)
 10. [Limpeza e conclusão](#10-limpeza-e-conclusão)
+11. [Quando usar sudo su ou sudo su - na prática](#11-quando-usar-sudo-su-ou-sudo-su---na-prática)
 
 ## 1. Conceitos fundamentais
 
@@ -373,6 +374,146 @@ No teste original foram criados /tmp/login-shell.txt e /tmp/non-login-shell.txt;
 **Conclusão:** sudo su e sudo su - não concedem níveis diferentes de privilégio ao root. A diferença fundamental é a inicialização de login, o diretório inicial e o ambiente resultante. A aplicação depende das variáveis necessárias, e não necessariamente de uma login shell.
 
 Consulte também [resultados experimentais](RESULTADOS.md).
+
+## 11. Quando usar sudo su ou sudo su - na prática
+
+**Não existe um comando universalmente melhor.** A escolha depende do diretório de trabalho e do ambiente de execução necessários. Os exemplos abaixo são cenários didáticos de administração Linux, complementares aos testes realizados no Debian.
+
+### 11.1. Quando utilizar sudo su (ou sudo -s)
+
+Use uma non-login shell quando precisar de uma sessão administrativa mantendo o diretório atual, sem executar automaticamente a sequência de inicialização de login.
+
+**Cenário A — Investigação de logs do Tomcat**
+
+```bash
+cd /var/log/tomcat/
+sudo su
+pwd
+tail -f catalina.out
+exit
+```
+
+O diretório de trabalho permanece em /var/log/tomcat/ se o acesso e os caminhos existirem. Para uma operação pontual, prefira `sudo tail -f /var/log/tomcat/catalina.out`. Os caminhos de logs variam conforme a instalação.
+
+**Cenário B — Administração de arquivos de configuração**
+
+```bash
+cd /opt/aplicacao/config/
+sudo -s
+ls -lah
+vim application.conf
+exit
+```
+
+Uma sessão administrativa mantém o diretório de trabalho inicial. Se a necessidade for somente editar um arquivo, prefira `sudoedit /opt/aplicacao/config/application.conf`, quando autorizado. Em produção, valide a configuração e siga o processo de mudança antes de aplicar alterações.
+
+**Cenário C — Troubleshooting controlado do ambiente**
+
+```bash
+sudo su
+command -v labapp
+source /etc/profile.d/labapp.sh
+command -v labapp
+shopt login_shell
+labapp
+exit
+```
+
+No laboratório, a aplicação passou a funcionar sem transformar a shell em login shell. Carregar apenas a configuração necessária ajuda a identificar a dependência responsável pela falha. Uma non-login shell não é necessariamente um ambiente limpo: pode herdar variáveis e executar arquivos de inicialização interativos. Use source somente em arquivos confiáveis, especialmente como root.
+
+### 11.2. Quando utilizar sudo su - (ou sudo -i)
+
+Use uma login shell quando precisar do ambiente de login do usuário de destino, incluindo as configurações globais e pessoais que ele normalmente carrega.
+
+**Cenário D — Administração de IBM MQ**
+
+```bash
+sudo su - mqm
+whoami
+pwd
+dspmq
+dspmqver
+exit
+```
+
+Alternativa direta, conforme autorização sudoers:
+
+```bash
+sudo -iu mqm
+```
+
+O ambiente de login pode disponibilizar caminhos e variáveis de MQ, caso estejam configurados para o usuário. A disponibilidade e autorização dos comandos dependem da instalação; o perfil de login não substitui a configuração específica do produto.
+
+**Cenário E — Aplicação Java**
+
+Exemplo hipotético de um perfil em /etc/profile.d/java.sh:
+
+```bash
+export JAVA_HOME=/opt/java/jdk-21
+export PATH="$JAVA_HOME/bin:$PATH"
+```
+
+Validação:
+
+```bash
+sudo -i
+echo "$JAVA_HOME"
+command -v java
+java -version
+exit
+```
+
+Se esse perfil existir e for carregado, a sessão de login disponibilizará suas configurações. O caminho deve corresponder à instalação real. Para serviços systemd, defina o ambiente explicitamente na unidade, sem depender de perfis de login.
+
+**Cenário F — Administração geral**
+
+```bash
+sudo -i
+whoami
+pwd
+shopt login_shell
+exit
+```
+
+Útil quando várias atividades administrativas exigem o ambiente de login do root. Não é necessário abrir uma sessão root para toda operação.
+
+### 11.3. Matriz de decisão
+
+| Necessidade | Comando preferencial |
+|---|---|
+| Consultar um log protegido | sudo tail -f /caminho/do/log |
+| Editar um arquivo protegido | sudoedit /caminho/do/arquivo |
+| Várias operações no diretório atual | sudo -s ou sudo su |
+| Inicializar o ambiente de login do root | sudo -i ou sudo su - |
+| Administração como mqm | sudo -iu mqm |
+| Administração como oracle | sudo -iu oracle |
+| Reiniciar um serviço autorizado | sudo systemctl restart named |
+| Instalar um pacote no Debian | sudo apt install pacote |
+| Carregar apenas uma configuração conhecida | source arquivo.sh |
+| Automação Ansible/AWX | become: true, caminho absoluto e environment explícito |
+
+### 11.4. Fluxograma de decisão
+
+```mermaid
+flowchart TD
+    A["Preciso realizar uma operação administrativa"] --> B{"Basta um comando?"}
+    B -->|Sim| C["sudo comando ou sudoedit"]
+    B -->|Não| D{"Preciso do ambiente de login?"}
+    D -->|Sim| E["sudo -i ou sudo -iu usuario"]
+    D -->|Não| F["sudo -s"]
+    E --> G["Validar identidade e ambiente"]
+    F --> G
+```
+
+### 11.5. Segurança, auditoria e boas práticas
+
+- Não confunda privilégios administrativos com ambiente de execução: os testes do LABAPP demonstram a diferença.
+- sudo su - reinicializa grande parte do ambiente, mas não é automaticamente mais seguro em todos os cenários. Arquivos de login também executam código; mantenha-os confiáveis e protegidos contra escrita não autorizada.
+- Prefira sudo por comando e permissões específicas quando possível. Isso favorece o menor privilégio e a auditoria. Os comandos executados dentro de uma shell root não são necessariamente registrados individualmente pelo sudo; depende da configuração de auditoria.
+- sudo -i e sudo -s evitam combinar dois programas para iniciar uma shell, mas não são substitutos internamente idênticos de sudo su - e sudo su. A escolha da shell, o ambiente, PAM e as políticas podem variar.
+- Em automação, declare o ambiente necessário explicitamente em vez de depender de uma sessão de login.
+
+**Regra de bolso:** use sudo comando para uma ação; sudo -s para várias ações mantendo o diretório atual; sudo -i para o ambiente de login do root; sudo -iu usuario para o ambiente de login de outro usuário. Use sudo su e sudo su - quando o comportamento específico de su for desejado. A escolha depende da tarefa, não de uma hierarquia de segurança ou privilégio entre as shells.
 
 ### Referências locais para aprofundamento
 
