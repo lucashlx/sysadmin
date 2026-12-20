@@ -1,6 +1,8 @@
 # Provisionamento de DNS BIND com Ansible — Rocky Linux
 
-**Laboratório pessoal — fase 1 (15/12/2026)**
+**Laboratório pessoal — fase 1 (15/12/2026), fase 2 validada em 20/12/2026.**
+
+> Status atualizado: consulte a seção Fase 2 ao final para a baseline HA e o plano AWX. As seções iniciais registram a evolução histórica.
 
 Objetivo: provisionar um resolvedor DNS a partir de uma VM Rocky Linux, mantendo o endereçamento IP manual e as configurações do BIND como arquivos estáticos em `roles/bind/files/`. O código é reutilizável para um segundo servidor. Não representa configuração de produção.
 
@@ -342,3 +344,141 @@ CD desabilita a validação para a consulta de diagnóstico; AD indica dados aut
 - [ ] Provisionar DNS02 com IP e configuração de escuta próprios (arquivo estático específico por host ou arquivo comum deliberadamente revisado); validar redundância sem assumir replicação automática de forwarders.
 
 A fase 1 está funcional. Este README reconstrói os arquivos a partir das etapas do laboratório; não é um checkout automático do diretório local do Mac.
+
+---
+
+# Fase 2 — Baseline DNS HA validada (20/12/2026)
+
+As seções 1–7 preservam a fase histórica de provisionamento do primeiro DNS. Esta atualização substitui o status de DNS02 planejado: ambos os servidores foram provisionados e a replicação foi validada. Os exemplos de endereços e zonas nesta publicação são fictícios; a configuração executável do ambiente local deve ser versionada separadamente.
+
+## Arquitetura atual
+
+```mermaid
+flowchart TD
+    C[Controller Ansible] -->|Job exclusivo DNS01| P[DNS01 Primary]
+    C -->|Job exclusivo DNS02| S[DNS02 Secondary]
+    P -->|NOTIFY| S
+    S -->|Consulta SOA e pedido AXFR ou IXFR| P
+    P -->|Resposta de transferência| S
+    P --> F[Forwarders globais]
+    S --> F
+```
+
+- Dois servidores Rocky Linux 10.3, BIND 9.18.33, VMware bridge, SSH por chave e sudo.
+- Ambos são resolvedores recursivos com ACL, validação DNSSEC e forwarders globais; DNS01 é Primary das duas zonas locais e DNS02 Secondary das duas.
+- A configuração é estática, específica por host, com as declarações de zona diretamente no named.conf. Não há geração por Jinja nem dual-primary.
+- Arquivos .db do Primary gerenciados por Ansible; cópias RAW e journals gerenciados pelo BIND.
+- O playbook possui assert de um único host por execução. O deploy deve ser realizado em jobs separados, com validação entre eles. Isso não impede dois jobs concorrentes: controle operacional adicional é necessário.
+- A integração com a RSFN é simulada; forward condicional por domínio ainda não foi implementado.
+
+```text
+roles/bind/files/
+├── common/named.forwarders.conf
+├── dns01/
+│   ├── named.conf
+│   └── zones/
+│       ├── rsfn.test.db
+│       └── ibbmq.example.test.db
+└── dns02/named.conf
+```
+
+Nomes ilustrativos, não idênticos aos arquivos locais.
+
+Proteção do playbook (trecho validado):
+
+```yaml
+hosts: dns
+become: true
+gather_facts: false
+pre_tasks:
+  - name: Validar execucao em apenas um servidor
+    ansible.builtin.assert:
+      that:
+        - ansible_play_hosts_all | length == 1
+      fail_msg: "Execucao bloqueada. Selecione apenas um servidor DNS."
+  - name: Coletar facts do servidor
+    ansible.builtin.setup:
+roles:
+  - common
+  - bind
+```
+
+A role copia os forwarders comuns, os arquivos de zonas somente para DNS01 e o named.conf específico do host. Valida zonas com named-checkzone e a configuração com named-checkconf -z. O handler valida novamente e recarrega o serviço. Check mode não substitui a validação real; backup não é rollback automático.
+
+## IXFR automático comprovado
+
+Exemplo ilustrativo das diretivas aplicadas apenas à zona RSFN simulada no Primary:
+
+```conf
+zone "rsfn.test" IN {
+    type primary;
+    file "rsfn.test.db";
+    ixfr-from-differences yes;
+    journal "/var/named/dynamic/rsfn.test.jnl";
+    max-ixfr-ratio unlimited;
+    allow-transfer { 192.0.2.106; };
+    notify yes;
+    also-notify { 192.0.2.106; };
+};
+```
+
+O journal foi criado automaticamente pelo BIND em diretório gravável com contexto SELinux named_cache_t, sem desativar SELinux nem alterar permissões. O limite unlimited foi escolhido exclusivamente para o experimento com zona pequena; não é recomendação de produção.
+
+| Experimento | Resultado observado |
+|---|---|
+| Transferência inicial | AXFR |
+| Registro alterado sem incremento de serial | Divergência; Secondary considerou zona atualizada |
+| Serial incrementado sem histórico | AXFR-style IXFR (fallback) |
+| Serial incrementado com histórico | IXFR efetivo e convergência |
+| Leitura do journal | DEL do SOA e A antigos, ADD do SOA e A novos |
+| AXFR anterior | 8 registros, 232 bytes |
+| IXFR efetivo | 6 registros, 232 bytes |
+| Consultas finais diretas | NOERROR, aa, serial e registro A iguais nos dois DNS |
+
+O fluxo foi automático: alteração de arquivo e serial → deploy no Primary → reload → journal → NOTIFY → solicitação do Secondary → IXFR → validação. Não executamos rndc refresh ou retransfer nesse experimento. O incremento do serial não garante IXFR isoladamente; o histórico e demais condições devem permitir a transferência.
+
+Comandos adicionais para estudo no Secondary (não executados nesse teste):
+
+```bash
+rndc refresh rsfn.test
+rndc retransfer rsfn.test
+rndc zonestatus rsfn.test
+```
+
+O primeiro antecipa a verificação; o segundo força nova transferência, não necessariamente incremental; o terceiro consulta o estado da zona.
+
+## Checkpoint — configuração básica concluída
+
+A baseline está funcional nos testes realizados, não homologada para produção. Um incidente de remoção acidental de uma declaração de zona foi detectado pelo diff e corrigido; validação sintática não garante a presença de zonas obrigatórias. A configuração e os registros das duas zonas foram recuperados e validados.
+
+### Cenários operacionais reservados para retomada
+
+- [ ] Refresh: observar a verificação periódica de serial.
+- [ ] Retry: observar tentativas após falha de comunicação.
+- [ ] Primary indisponível: testar respostas autoritativas do Secondary.
+- [ ] Expire: medir o limite desde a última renovação bem-sucedida.
+- [ ] Recuperação: verificar ressincronização.
+- [ ] Secondary indisponível: alterar o Primary e recuperar o Secondary.
+- [ ] Failover do resolvedor cliente.
+- [ ] Ausência de histórico incremental: fallback em teste controlado.
+- [ ] Restart: persistência das zonas e journals.
+- [ ] Rollback: restaurar conteúdo com serial superior.
+- [ ] Configuração inválida: testar proteções e recuperação.
+- [ ] Cache e TTL: observar propagação e respostas em cache.
+
+Ponto de retomada: etapa 33, inspeção de rndc zonestatus no Secondary, ambos os servidores online. SOA didático: refresh 60 s, retry 30 s, expire 600 s, TTL 300 s, negative TTL 60 s. Verificar intervalos efetivos do BIND antes de simular falhas. Snapshot das duas VMs recomendado, ainda não confirmado.
+
+Pendências de arquitetura: forward condicional RSFN simulado, TSIG, validação de zonas obrigatórias e serial, rollback seguro, monitoramento, GMUD completa. O AWX passa a ser o foco imediato.
+
+## Fase 3 — Integração com AWX (planejada)
+
+Reutilizar o projeto Ansible existente, versionando a árvore executável real em repositório privado, sem chaves privadas, senhas, logs ou backups. Não usar diretamente os IPs de documentação deste README como inventário executável.
+
+1. Conferir arquivos locais e publicar a baseline privada.
+2. Configurar Organization, Inventory e Hosts no AWX; criar grupo dns.
+3. Configurar credencial Machine (SSH e sudo) no AWX, não no Git. Remover caminho de chave SSH específico do Mac no inventário usado pelo AWX.
+4. Criar Project Git e sincronizar; verificar conectividade do execution environment com os dois DNS e disponibilidade de ansible.posix.
+5. Criar dois Job Templates com o mesmo playbook, limites fixos dns01 e dns02, sem execução simultânea. Manter assert de um host.
+6. Validar conectividade e check/diff; executar individualmente e conferir a baseline antes do próximo servidor.
+
+A integração AWX ainda não foi executada. O código local é a referência; esta publicação é documentação sanitizada, não uma cópia automática do projeto.
