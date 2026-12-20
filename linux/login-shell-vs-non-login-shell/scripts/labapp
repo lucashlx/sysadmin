@@ -1,0 +1,17 @@
+#!/bin/bash
+
+echo "=============================="
+echo " LABAPP - Sistema Corporativo"
+echo "=============================="
+
+echo "Usuario: $(whoami)"
+echo "Diretorio atual: $(pwd)"
+echo "APP_HOME: $APP_HOME"
+echo "APP_ENV: $APP_ENV"
+
+if [ -z "$APP_HOME" ] || [ -z "$APP_ENV" ]; then
+    echo "ERRO: Ambiente nao configurado!"
+    exit 1
+fi
+
+echo "Aplicacao executada com sucesso!"
